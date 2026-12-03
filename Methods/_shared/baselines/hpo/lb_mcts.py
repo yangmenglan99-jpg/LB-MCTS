@@ -1,10 +1,10 @@
 """LB-MCTS phase-one tree-search skeleton.
 
-This module deliberately implements only the shared MCTS state and the framework's
-``ask``/``tell`` contract.  Proposals are sampled from the repository-wide
-``ConfigurationSpace``.  Algorithm-local BO, the LLM proposer, selective tuning
-memory, and dynamic proposer selection are added in later phases without changing
-the public optimizer contract defined here.
+This module owns the shared MCTS state and the framework's ``ask``/``tell``
+contract.  Each algorithm node has an isolated Gaussian-process surrogate.  BO
+proposals combine global random candidates and one-exchange neighborhoods from
+evaluated HP nodes.  LLM proposal, selective tuning memory, and dynamic proposer
+selection are added in later phases without changing the public contract.
 """
 
 from __future__ import annotations
@@ -16,10 +16,18 @@ from typing import Optional
 
 import numpy as np
 from ConfigSpace import Configuration
+from ConfigSpace.util import get_one_exchange_neighbourhood
 
 from baselines.core.types import TrialInfo, TrialValue
 from baselines.core.utils import derive_dataset_seed
 from baselines.hpo.base import HPO
+from baselines.hpo.lb_mcts_bo import (
+    AlgorithmSurrogate,
+    BOCandidate,
+    BO_LOCAL_SEARCH,
+    BO_RANDOM_SEARCH,
+    choose_by_expected_improvement,
+)
 
 
 def _configuration_key(config: Configuration) -> str:
@@ -41,6 +49,9 @@ class HPNode:
     cost: float = math.inf
     subtree_best_cost: float = math.inf
     status: str = "PENDING"
+    predicted_mean: Optional[float] = None
+    predicted_std: Optional[float] = None
+    acquisition_value: Optional[float] = None
 
     @property
     def mean_reward(self) -> float:
@@ -57,6 +68,10 @@ class AlgorithmNode:
     reward_sum: float = 0.0
     best_cost: float = math.inf
     hp_node_ids: list[int] = dataclasses.field(default_factory=list)
+    observed_configs: list[Configuration] = dataclasses.field(default_factory=list)
+    observed_costs: list[float] = dataclasses.field(default_factory=list)
+    surrogate: Optional[AlgorithmSurrogate] = None
+    gp_fit_count: int = 0
 
     @property
     def mean_reward(self) -> float:
@@ -65,7 +80,7 @@ class AlgorithmNode:
 
 @dataclasses.dataclass
 class LBMCTS(HPO):
-    """Minimal LB-MCTS optimizer using a tree and random legal expansions.
+    """LB-MCTS optimizer with a tree and algorithm-local BO proposers.
 
     The shared trainer minimizes ``TrialValue.cost``.  Rewards therefore measure
     relative *loss reduction*, the minimization equivalent of the improvement
@@ -76,6 +91,15 @@ class LBMCTS(HPO):
     warmup_per_algorithm: int = 3
     candidate_batch_size: int = 128
     max_sampling_rounds: int = 16
+    bo_min_observations: int = 3
+    bo_random_candidates: int = 256
+    bo_local_candidates_per_node: int = 8
+    bo_local_max_candidates: int = 256
+    bo_local_stdev: float = 0.2
+    bo_xi: float = 0.0
+    gp_alpha: float = 1e-3
+    gp_kernel_nu: float = 2.5
+    gp_n_restarts_optimizer: int = 0
 
     _rng: np.random.Generator = dataclasses.field(init=False, repr=False)
     _algorithms: dict[str, AlgorithmNode] = dataclasses.field(init=False, repr=False)
@@ -97,6 +121,16 @@ class LBMCTS(HPO):
             raise ValueError("warmup_per_algorithm must be at least one")
         if self.candidate_batch_size < 1 or self.max_sampling_rounds < 1:
             raise ValueError("sampling limits must be positive")
+        if self.bo_min_observations < 1:
+            raise ValueError("bo_min_observations must be at least one")
+        if self.bo_random_candidates < 1:
+            raise ValueError("bo_random_candidates must be positive")
+        if self.bo_local_candidates_per_node < 0 or self.bo_local_max_candidates < 0:
+            raise ValueError("local candidate limits must be non-negative")
+        if self.bo_local_stdev <= 0:
+            raise ValueError("bo_local_stdev must be positive")
+        if self.gp_alpha <= 0 or self.gp_n_restarts_optimizer < 0:
+            raise ValueError("invalid Gaussian-process settings")
 
         seed = derive_dataset_seed(self.exp_config.random_state,
                                    self.exp_config.dataset or "dataset")
@@ -173,7 +207,11 @@ class LBMCTS(HPO):
         tied = [node for node, value in zip(evaluated, values) if value == best]
         return tied[int(self._rng.integers(len(tied)))]
 
-    def _sample_for_algorithm(self, algorithm: str) -> Configuration:
+    def _sample_candidates_for_algorithm(
+        self, algorithm: str, count: int,
+    ) -> list[Configuration]:
+        selected: list[Configuration] = []
+        selected_keys: set[str] = set()
         batch_size = max(self.candidate_batch_size, len(self._algorithms) * 2)
         for _ in range(self.max_sampling_rounds):
             sampled = self.cs.sample_configuration(size=batch_size)
@@ -181,30 +219,137 @@ class LBMCTS(HPO):
             for candidate in candidates:
                 key = _configuration_key(candidate)
                 if (str(candidate["__choice__"]) == algorithm
-                        and key not in self._seen and key not in self._pending):
-                    return candidate
+                        and key not in self._seen and key not in self._pending
+                        and key not in selected_keys):
+                    selected.append(candidate)
+                    selected_keys.add(key)
+                    if len(selected) >= count:
+                        return selected
+        if selected:
+            return selected
         raise RuntimeError(
             f"Unable to sample a new legal configuration for {algorithm!r}; "
             "increase candidate_batch_size or max_sampling_rounds"
         )
 
+    def _sample_for_algorithm(self, algorithm: str) -> Configuration:
+        return self._sample_candidates_for_algorithm(algorithm, 1)[0]
+
+    def _fit_surrogate(self, algorithm: AlgorithmNode) -> AlgorithmSurrogate:
+        if len(algorithm.observed_configs) != len(algorithm.observed_costs):
+            raise RuntimeError("algorithm-local BO history is inconsistent")
+        if any(str(config["__choice__"]) != algorithm.name
+               for config in algorithm.observed_configs):
+            raise RuntimeError("cross-algorithm observations reached a local GP")
+        if algorithm.surrogate is None:
+            seed = int(self._rng.integers(0, np.iinfo(np.int32).max))
+            algorithm.surrogate = AlgorithmSurrogate(
+                self.cs,
+                algorithm.name,
+                seed,
+                alpha=self.gp_alpha,
+                kernel_nu=self.gp_kernel_nu,
+                n_restarts_optimizer=self.gp_n_restarts_optimizer,
+            )
+        algorithm.surrogate.fit(
+            algorithm.observed_configs, algorithm.observed_costs,
+        )
+        algorithm.gp_fit_count += 1
+        return algorithm.surrogate
+
+    def _random_candidate_pool(self, algorithm: AlgorithmNode) -> list[BOCandidate]:
+        configs = self._sample_candidates_for_algorithm(
+            algorithm.name, self.bo_random_candidates,
+        )
+        return [BOCandidate(config=config, source=BO_RANDOM_SEARCH, parent_id=None)
+                for config in configs]
+
+    def _local_candidate_pool(self, algorithm: AlgorithmNode) -> list[BOCandidate]:
+        if (self.bo_local_candidates_per_node == 0
+                or self.bo_local_max_candidates == 0):
+            return []
+        result: list[BOCandidate] = []
+        keys: set[str] = set()
+        for node_id in algorithm.hp_node_ids:
+            parent = self._hp_nodes[node_id]
+            if parent.status != "SUCCESS":
+                continue
+            seed = int(self._rng.integers(0, np.iinfo(np.int32).max))
+            try:
+                neighborhood = get_one_exchange_neighbourhood(
+                    parent.config,
+                    seed=seed,
+                    num_neighbors=self.bo_local_candidates_per_node,
+                    stdev=self.bo_local_stdev,
+                )
+                accepted = 0
+                for config in neighborhood:
+                    key = _configuration_key(config)
+                    if (str(config["__choice__"]) != algorithm.name
+                            or key in self._seen or key in self._pending
+                            or key in keys):
+                        continue
+                    result.append(BOCandidate(
+                        config=config,
+                        source=BO_LOCAL_SEARCH,
+                        parent_id=parent.node_id,
+                    ))
+                    keys.add(key)
+                    accepted += 1
+                    if (accepted >= self.bo_local_candidates_per_node
+                            or len(result) >= self.bo_local_max_candidates):
+                        break
+            except (ValueError, TypeError, KeyError):
+                # A legal random pool remains available if a ConfigSpace edge
+                # case cannot construct a neighborhood for this parent.
+                continue
+            if len(result) >= self.bo_local_max_candidates:
+                break
+        return result
+
+    def _bo_candidate(self, algorithm: AlgorithmNode) -> BOCandidate:
+        surrogate = self._fit_surrogate(algorithm)
+        random_pool = self._random_candidate_pool(algorithm)
+        local_pool = self._local_candidate_pool(algorithm)
+        pool: list[BOCandidate] = []
+        seen: set[str] = set()
+        # Prefer local provenance when the same legal configuration appears in
+        # both pools; it preserves a meaningful optimization trajectory.
+        for candidate in local_pool + random_pool:
+            key = _configuration_key(candidate.config)
+            if key not in seen:
+                pool.append(candidate)
+                seen.add(key)
+        return choose_by_expected_improvement(
+            surrogate, pool, algorithm.best_cost, xi=self.bo_xi,
+        )
+
     def ask(self) -> TrialInfo:
         algorithm = self._select_algorithm()
-        parent = self._select_parent(algorithm)
-        config = self._sample_for_algorithm(algorithm.name)
-        action = "WARMUP" if parent is None else "RANDOM_EXPANSION"
+        required = max(self.warmup_per_algorithm, self.bo_min_observations)
+        if len(algorithm.observed_costs) < required:
+            candidate = BOCandidate(
+                config=self._sample_for_algorithm(algorithm.name),
+                source="WARMUP",
+                parent_id=None,
+            )
+        else:
+            candidate = self._bo_candidate(algorithm)
         node = HPNode(
             node_id=self._next_node_id,
             algorithm=algorithm.name,
-            config=config,
-            parent_id=parent.node_id if parent else None,
-            action=action,
+            config=candidate.config,
+            parent_id=candidate.parent_id,
+            action=candidate.source,
+            predicted_mean=candidate.predicted_mean,
+            predicted_std=candidate.predicted_std,
+            acquisition_value=candidate.acquisition_value,
         )
         self._next_node_id += 1
         self._hp_nodes[node.node_id] = node
         algorithm.hp_node_ids.append(node.node_id)
-        self._pending[_configuration_key(config)] = node.node_id
-        return TrialInfo(config=config, seed=self.exp_config.random_state)
+        self._pending[_configuration_key(candidate.config)] = node.node_id
+        return TrialInfo(config=candidate.config, seed=self.exp_config.random_state)
 
     def _ancestors(self, node: HPNode):
         current: Optional[HPNode] = node
@@ -244,19 +389,30 @@ class LBMCTS(HPO):
         algorithm.visits += 1
         algorithm.reward_sum += reward
         algorithm.best_cost = min(algorithm.best_cost, cost)
+        if success:
+            if str(info.config["__choice__"]) != algorithm.name:
+                raise RuntimeError("trial result was routed to the wrong algorithm")
+            algorithm.observed_configs.append(info.config)
+            algorithm.observed_costs.append(cost)
         self._root_visits += 1
         self._seen.add(key)
 
     def stats(self) -> dict:
         """Return JSON-safe diagnostics for tests and later audit output."""
         return {
-            "phase": "mcts_random_proposer",
+            "phase": "mcts_bo_proposer",
             "root_visits": self._root_visits,
             "hp_nodes": len(self._hp_nodes),
             "pending": len(self._pending),
+            "actions": {
+                action: sum(node.action == action for node in self._hp_nodes.values())
+                for action in ("WARMUP", BO_RANDOM_SEARCH, BO_LOCAL_SEARCH)
+            },
             "algorithms": {
                 name: {
                     "visits": node.visits,
+                    "observations": len(node.observed_costs),
+                    "gp_fit_count": node.gp_fit_count,
                     "best_cost": node.best_cost if math.isfinite(node.best_cost) else None,
                     "mean_reward": node.mean_reward,
                 }

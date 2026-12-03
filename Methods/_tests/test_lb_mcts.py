@@ -53,7 +53,14 @@ def test_factory_uses_shared_space_and_visits_each_algorithm_before_revisit():
 
 
 def test_relative_loss_improvement_backpropagates_through_trajectory():
-    optimizer = _optimizer(warmup_per_algorithm=1, candidate_batch_size=8)
+    optimizer = _optimizer(
+        warmup_per_algorithm=1,
+        bo_min_observations=1,
+        bo_random_candidates=4,
+        bo_local_candidates_per_node=2,
+        bo_local_max_candidates=4,
+        candidate_batch_size=8,
+    )
     first = optimizer.ask()
     optimizer.tell(first, TrialValue(cost=0.5))
 
@@ -67,10 +74,10 @@ def test_relative_loss_improvement_backpropagates_through_trajectory():
     optimizer.tell(third, TrialValue(cost=previous / 2.0))
 
     node = optimizer.hp_nodes[2]
-    assert node.action == "RANDOM_EXPANSION"
-    assert node.parent_id is not None
+    assert node.action in {"BO_RANDOM_SEARCH", "BO_LOCAL_SEARCH"}
     assert math.isclose(node.reward_sum, 0.5)
-    assert optimizer.hp_nodes[node.parent_id].subtree_best_cost <= previous / 2.0
+    if node.parent_id is not None:
+        assert optimizer.hp_nodes[node.parent_id].subtree_best_cost <= previous / 2.0
 
 
 def test_failed_trial_is_recorded_without_corrupting_best_cost():

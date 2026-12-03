@@ -515,6 +515,17 @@ def build_constructor_options(
             "warmup_per_algorithm": options.get("warmup_per_algorithm", 3),
             "candidate_batch_size": options.get("candidate_batch_size", 128),
             "max_sampling_rounds": options.get("max_sampling_rounds", 16),
+            "bo_min_observations": options.get("bo_min_observations", 3),
+            "bo_random_candidates": options.get("bo_random_candidates", 256),
+            "bo_local_candidates_per_node": options.get(
+                "bo_local_candidates_per_node", 8,
+            ),
+            "bo_local_max_candidates": options.get("bo_local_max_candidates", 256),
+            "bo_local_stdev": options.get("bo_local_stdev", 0.2),
+            "bo_xi": options.get("bo_xi", 0.0),
+            "gp_alpha": options.get("gp_alpha", 1e-3),
+            "gp_kernel_nu": options.get("gp_kernel_nu", 2.5),
+            "gp_n_restarts_optimizer": options.get("gp_n_restarts_optimizer", 0),
         }
 
     if method_name == "CASH-CRS":

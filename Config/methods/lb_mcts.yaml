@@ -24,3 +24,16 @@ method_options:
   warmup_per_algorithm: 3
   candidate_batch_size: 128
   max_sampling_rounds: 16
+
+  # Per-algorithm BO proposer. Histories and GPs are never shared across
+  # algorithms.
+  bo_min_observations: 3
+  bo_random_candidates: 256
+  bo_local_candidates_per_node: 8
+  bo_local_max_candidates: 256
+  bo_local_stdev: 0.2
+  bo_xi: 0.0
+
+  gp_alpha: 1.0e-3
+  gp_kernel_nu: 2.5
+  gp_n_restarts_optimizer: 0
