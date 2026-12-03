@@ -23,6 +23,9 @@ _ALIASES = {
     "llm_cash": "LLMCASH",
     "llm-cash": "LLMCASH",
     "llmcash": "LLMCASH",
+    "lb-mcts": "LBMCTS",
+    "lb_mcts": "LBMCTS",
+    "lbmcts": "LBMCTS",
     "cash-crs": "CASH-CRS",
     "cash_crs": "CASH-CRS",
     "cashcrs": "CASH-CRS",
@@ -65,6 +68,7 @@ def load_hpo_method(
         "amg" / "automhs_gpt" / "AMG"        → AutoMHS-GPT（GPT 推荐）
         "actr" / "autoctr" / "ACTR"          → AutoCTR（元学习 CASH）
         "llm_cash" / "llmcash" / "LLMCASH"   → LLM-CASH（LLM 上下文内元学习）
+        "lb_mcts" / "lb-mcts" / "LBMCTS"     → LB-MCTS（树结构 CASH 搜索）
 
     ``llm_cash_options`` 将历史池、只读知识库参数及模式显式传给 LLMCASH。
     未指定的选项沿用该类及模块默认值；其他方法不接受此参数。
@@ -143,9 +147,13 @@ def load_hpo_method(
         return LLMCASH(history=history, cs=cs, exp_config=exp_config,
                        raw_training_data=raw_training_data,
                        **_constructor_options(LLMCASH, options))
+    elif resolved == "LBMCTS":
+        from baselines.hpo.lb_mcts import LBMCTS
+        return LBMCTS(history=history, cs=cs, exp_config=exp_config,
+                      **_constructor_options(LBMCTS, method_options))
     else:
         raise ValueError(
             f"Unknown HPO method '{method_name}'. "
-            f"Available: RS, BO, HB, AC, AMG, ACTR, LLMCASH "
+            f"Available: RS, BO, HB, AC, AMG, ACTR, LLMCASH, LBMCTS "
             f"(aliases: {list(_ALIASES.keys())})"
         )

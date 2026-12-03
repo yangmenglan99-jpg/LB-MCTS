@@ -13,6 +13,7 @@ Methods/
 ├── AC/              # Auto-CASH（含 AC 运行资产）
 ├── AMG/             # AutoMHS-GPT
 ├── LLM-CASH/        # LLM as In-Context Meta-Learner
+├── LB-MCTS/         # LLM + BO 的树结构 CASH（分阶段复现）
 ├── CASH-CRS/        # 本研究的 CASH-CRS 方法
 ├── aCTR/            # AutoCTR（补充方法，暂无独立入口）
 ├── _shared/         # 共享内核：core、evaluation、hpo/base 与各方法实现
@@ -36,6 +37,7 @@ python HB/run.py
 python AC/run.py
 python AMG/run.py
 python LLM-CASH/run.py
+python LB-MCTS/run.py
 python CASH-CRS/run.py
 
 # 全部基线统一跑批（计划见 Config/methods/run_all.yaml）

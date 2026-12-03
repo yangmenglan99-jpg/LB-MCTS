@@ -1,0 +1,26 @@
+# LB-MCTS phase-one configuration.
+extends: common.yaml
+
+dataset: wine
+max_iterations: 100
+config_file_name: "lb_mcts_{dataset}"
+
+# The paper uses eight algorithms.  Keeping this list explicit also makes the
+# first implementation comparable with the released supplementary code.
+experiment:
+  search_space:
+    include:
+      - catboost
+      - gradient_boosting
+      - lightgbm
+      - xgboost
+      - adaboost
+      - random_forest
+      - linear_model
+      - extra_trees
+
+method_options:
+  c_puct: 1.4142135623730951
+  warmup_per_algorithm: 3
+  candidate_batch_size: 128
+  max_sampling_rounds: 16

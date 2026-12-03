@@ -103,6 +103,12 @@ def run_experiment(
                        "diagnostics": optimizer.diagnostics}, stream,
                       ensure_ascii=False, indent=2, allow_nan=False)
         log.info("CASH-CRS recommendation audit saved: %s", audit_path)
+    if exp_config.hpo_method.lower() in {"lbmcts", "lb-mcts", "lb_mcts"}:
+        audit_path = out_path.removesuffix(".csv.gz") + ".tree.json"
+        with open(audit_path, "w", encoding="utf-8") as stream:
+            json.dump(optimizer.stats(), stream, ensure_ascii=False, indent=2,
+                      allow_nan=False)
+        log.info("LB-MCTS tree audit saved: %s", audit_path)
 
     successful = [(cfg, value) for cfg, value in zip(history.configs, history.targets)
                   if value.status == "SUCCESS" and np.isfinite(value.default)]

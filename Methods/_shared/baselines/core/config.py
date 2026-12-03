@@ -49,12 +49,14 @@ _METHOD_ALIASES = {
     "amg": "AMG", "automhs_gpt": "AMG", "automhs-gpt": "AMG", "automhsgpt": "AMG",
     "actr": "ACTR", "autoctr": "ACTR",
     "llm_cash": "LLMCASH", "llm-cash": "LLMCASH", "llmcash": "LLMCASH",
+    "lb_mcts": "LBMCTS", "lb-mcts": "LBMCTS", "lbmcts": "LBMCTS",
     "cash-crs": "CASH-CRS", "cash_crs": "CASH-CRS", "cashcrs": "CASH-CRS",
 }
 
 _CONFIG_SLUGS = {
     "RS": "rs", "BO": "bo", "HB": "hb", "AC": "ac", "AMG": "amg",
-    "ACTR": "actr", "LLMCASH": "llm_cash", "CASH-CRS": "cash_crs",
+    "ACTR": "actr", "LLMCASH": "llm_cash", "LBMCTS": "lb_mcts",
+    "CASH-CRS": "cash_crs",
 }
 
 # CASH-CRS 的 --set 前缀：这些配置属于检索/YAML 层，而不是方法参数层。
@@ -507,6 +509,14 @@ def build_constructor_options(
             "prompt_dir": paths.get("prompts_dir"),
         }
 
+    if method_name == "LBMCTS":
+        return {
+            "c_puct": options.get("c_puct", 2 ** 0.5),
+            "warmup_per_algorithm": options.get("warmup_per_algorithm", 3),
+            "candidate_batch_size": options.get("candidate_batch_size", 128),
+            "max_sampling_rounds": options.get("max_sampling_rounds", 16),
+        }
+
     if method_name == "CASH-CRS":
         allowed = {
             "kb_path", "index_path", "meta_cache_path", "meta_feature_source",
@@ -911,4 +921,7 @@ def run_method_cli(
     if method_name == "CASH-CRS":
         log.info("Recommendation audit: %s",
                  out.removesuffix(".csv.gz") + ".recommendation.json")
+    if method_name == "LBMCTS":
+        log.info("Tree audit: %s",
+                 out.removesuffix(".csv.gz") + ".tree.json")
     return out
